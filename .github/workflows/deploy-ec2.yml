@@ -119,7 +119,18 @@ jobs:
           normalize_multiline_secret "$EC2_SSH_KEY" > "$HOME/.ssh/ec2_key"
           normalize_multiline_secret "$EC2_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/ec2_key" "$HOME/.ssh/known_hosts"
-          ssh-keygen -y -f "$HOME/.ssh/ec2_key" > /dev/null
+
+          if ! ssh-keygen -y -f "$HOME/.ssh/ec2_key" > /dev/null 2>&1; then
+            if base64 --decode "$HOME/.ssh/ec2_key" > "$HOME/.ssh/ec2_key.decoded" 2>/dev/null &&
+              ssh-keygen -y -f "$HOME/.ssh/ec2_key.decoded" > /dev/null 2>&1; then
+              mv "$HOME/.ssh/ec2_key.decoded" "$HOME/.ssh/ec2_key"
+              chmod 600 "$HOME/.ssh/ec2_key"
+            else
+              rm -f "$HOME/.ssh/ec2_key.decoded"
+              echo "::error::EC2_SSH_KEY is neither a valid PEM/OpenSSH private key nor its base64 representation"
+              exit 1
+            fi
+          fi
 
       - name: Update and deploy on EC2
         env:
