@@ -1,0 +1,159 @@
+name: CI/CD - AWS EC2
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      EC2_HOST:
+        required: true
+      EC2_USER:
+        required: true
+      EC2_SSH_KEY:
+        required: true
+      EC2_KNOWN_HOSTS:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delivery-production
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@v6
+        with:
+          repository: ArmandoAgui/delivery_backend
+          ref: ${{ github.repository == 'ArmandoAgui/delivery_backend' && github.sha || 'main' }}
+          path: delivery_backend
+          persist-credentials: false
+
+      - name: Checkout frontend
+        uses: actions/checkout@v6
+        with:
+          repository: ArmandoAgui/delivery_frontend
+          ref: ${{ github.repository == 'ArmandoAgui/delivery_frontend' && github.sha || 'main' }}
+          path: delivery_frontend
+          persist-credentials: false
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+          cache-dependency-path: delivery_backend/pom.xml
+
+      - name: Test backend
+        working-directory: delivery_backend
+        run: |
+          set -Eeuo pipefail
+          chmod +x mvnw
+          ./mvnw --batch-mode --no-transfer-progress verify
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: delivery_frontend/package-lock.json
+
+      - name: Build and type-check frontend
+        working-directory: delivery_frontend
+        run: |
+          set -Eeuo pipefail
+          npm ci
+          npm run build
+
+      - name: Validate production Compose
+        working-directory: delivery_backend
+        run: |
+          set -Eeuo pipefail
+          docker compose \
+            -f docker-compose.aws.yml \
+            --env-file deploy/aws.env.example \
+            config --quiet
+
+      - name: Build production images
+        working-directory: delivery_backend
+        run: |
+          set -Eeuo pipefail
+          docker compose \
+            -f docker-compose.aws.yml \
+            --env-file deploy/aws.env.example \
+            build --pull backend frontend
+
+  deploy:
+    name: Deploy through SSH
+    needs: validate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+
+    steps:
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$EC2_SSH_KEY" > "$HOME/.ssh/ec2_key"
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/ec2_key" "$HOME/.ssh/known_hosts"
+          ssh-keygen -y -f "$HOME/.ssh/ec2_key" > /dev/null
+
+      - name: Update and deploy on EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          set -Eeuo pipefail
+          : "${EC2_HOST:?EC2_HOST is required}"
+          : "${EC2_USER:?EC2_USER is required}"
+
+          ssh \
+            -i "$HOME/.ssh/ec2_key" \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            "${EC2_USER}@${EC2_HOST}" 'bash -se' <<'REMOTE'
+          set -Eeuo pipefail
+
+          readonly DEPLOY_ROOT="$HOME/delivery-deploy"
+          readonly BACKEND_DIR="$DEPLOY_ROOT/delivery_backend"
+          readonly FRONTEND_DIR="$DEPLOY_ROOT/delivery_frontend"
+
+          test -d "$BACKEND_DIR/.git"
+          test -d "$FRONTEND_DIR/.git"
+
+          # Load the deployment script from origin/main so the first deployment
+          # can use it before the EC2 checkout has been updated.
+          git -C "$BACKEND_DIR" fetch --quiet origin main
+          git -C "$BACKEND_DIR" show origin/main:deploy/deploy-ec2.sh |
+            bash -s -- "$DEPLOY_ROOT"
+          REMOTE
+
+      - name: Write deployment summary
+        if: success()
+        run: |
+          {
+            echo "## EC2 deployment completed"
+            echo
+            echo "- Trigger: \`${{ github.repository }}@${{ github.sha }}\`"
+            echo "- Target: AWS EC2 production"
+            echo "- Compose project: \`delivery_backend\`"
+            echo "- Result: containers and HTTPS health checks passed"
+          } >> "$GITHUB_STEP_SUMMARY"
