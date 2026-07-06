@@ -81,6 +81,27 @@ Internet -> Nginx -> /swagger-ui y /v3/api-docs -> Backend
 
 No se exponen directamente PostgreSQL ni el puerto interno del backend.
 
+## CI/CD Deployment
+
+El despliegue hacia AWS EC2 está automatizado con GitHub Actions. Un `push` a
+`main` en el backend o frontend ejecuta pruebas y builds de producción y,
+si todo es válido, actualiza la instancia mediante SSH y Docker Compose.
+
+El pipeline reconstruye únicamente los servicios afectados, conserva los
+volúmenes persistentes y comprueba contenedores, health checks y OpenAPI antes
+de marcar el despliegue como exitoso.
+
+Los dos repositorios requieren estos GitHub Secrets:
+
+- `EC2_HOST`: IP o DNS público de EC2.
+- `EC2_USER`: usuario SSH.
+- `EC2_SSH_KEY`: contenido completo de la llave privada.
+- `EC2_KNOWN_HOSTS`: claves SSH verificadas de la instancia.
+
+Las credenciales no se almacenan en el repositorio. La configuración,
+operación, procedimiento manual de emergencia y verificaciones se describen en
+[`DEPLOYMENT_PIPELINE.md`](DEPLOYMENT_PIPELINE.md).
+
 ## Ejecucion Local
 
 ### 1. Requisitos
